@@ -119,7 +119,7 @@ options:
     display: Number
     contents:
       type: integer
-      value: 32
+      value: 80
       min: 10
       max: 80
       step: 1

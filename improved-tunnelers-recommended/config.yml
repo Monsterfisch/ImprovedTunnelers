@@ -40,6 +40,9 @@ config-sparse:
           overlay:
             contents:
               suggested-value: true
+          range:
+            contents:
+              suggested-value: 32
         collapse:
           enabled:
             contents:
