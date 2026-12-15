@@ -111,6 +111,18 @@ options:
     contents:
       type: boolean
       value: false
+  - url: improved-tunnelers.digging.range
+    name: improved-tunnelers-digging-range
+    header: '{{digging_range}}'
+    text: '{{digging_range_tooltip}}'
+    hasHeader: true
+    display: Number
+    contents:
+      type: integer
+      value: 32
+      min: 10
+      max: 80
+      step: 1
   category:
   - '{{balance_changes}}'
   - '{{cat_siege_sapping}}'

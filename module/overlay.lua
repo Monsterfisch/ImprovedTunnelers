@@ -37,6 +37,13 @@ M.MARK_FRAME = 0x37            -- 1-based: the red diamond (0x39 is the moat's b
 M.TALL_STEP = 8                -- the game draws the taller piece at frame + 8, 9 px lower
 M.BLEND = 0x18                 -- the moat's own blend level
 M.RAISED = 16                  -- the dig raises a tile only below this height
+-- The map draws every tile on screen twice a frame, and zoomed out that is most of the map.
+-- So the marks are grouped in blocks of 256 tiles, with one byte a block saying whether any
+-- mark may be in it: most tiles are passed over on that byte alone, which stays in the
+-- cache, instead of a read from the large mark map. A block's byte is set with every mark
+-- written into it and cleared by a sweep, one block a game tick, once the block is empty.
+M.BLOCK_SHIFT = 8
+M.BLOCKS = (M.TILES + 255) >> 8  -- the mark map is padded to whole blocks
 
 -- renderMap: the ground of a tile is drawn, then the moat mark if the tile has one.
 --   cmp [tileImage], 0xFF / je / cmp [esp+0x38], 0 / je / call RenderTerrainTilesCenterPiece /
@@ -81,6 +88,9 @@ je mt_no
 cmp eax, TILES
 jae mt_no
 mov ecx, eax
+shr eax, BLOCK_SHIFT
+cmp byte [BLOCKS_ADDRESS+eax], 0
+je mt_no
 mov eax, [MARKS_ADDRESS+ecx*4]
 test eax, eax
 jz mt_no
@@ -199,6 +209,9 @@ jae d_walked
 cmp edi, MAP_ROWS
 jae d_walked
 mov [MARKS_ADDRESS+esi*4], edx
+mov eax, esi
+shr eax, BLOCK_SHIFT
+mov byte [BLOCKS_ADDRESS+eax], 1
 cmp ecx, ebx
 jge d_walked
 mov eax, ecx
@@ -232,20 +245,28 @@ mov eax, [ecx+UNIT_TILE]
 cmp eax, TILES
 jae d_out
 mov [MARKS_ADDRESS+eax*4], edx
+shr eax, BLOCK_SHIFT
+mov byte [BLOCKS_ADDRESS+eax], 1
 d_out:
 mov edx, [CURRENT_UNIT_ADDRESS]
 jmp RETURN_ADDRESS
 ]]
 
--- After a load (or at start): forget every mark, start a new stamp generation, and mark the
--- tiles still waiting in the collapse queue. Called from queue_tick inside its pushad.
+-- Called from queue_tick every tick, inside its pushad. After a load (or at start): forget
+-- every mark, start a new stamp generation, and mark the tiles still waiting in the collapse
+-- queue. Then, every tick: look at one block and clear its byte if no mark is left in it.
 M.rebuild = [[
+cmp dword [REBUILD_ADDRESS], 0
+je r_sweep
 mov dword [REBUILD_ADDRESS], 0
 cld
 mov edi, MARKS_ADDRESS
 mov ecx, TILES
 xor eax, eax
 rep stosd
+mov edi, BLOCKS_ADDRESS
+mov ecx, BLOCKS
+rep stosb
 mov al, [GENERATION_ADDRESS]
 add al, 1
 jnz r_generation
@@ -271,8 +292,32 @@ mov edx, [edx]
 cmp edx, TILES
 jae r_next
 mov [MARKS_ADDRESS+edx*4], eax
+shr edx, BLOCK_SHIFT
+mov byte [BLOCKS_ADDRESS+edx], 1
 jmp r_next
 r_done:
+r_sweep:
+mov ecx, [SWEEP_ADDRESS]
+add ecx, 1
+cmp ecx, BLOCKS
+jb r_block
+xor ecx, ecx
+r_block:
+mov [SWEEP_ADDRESS], ecx
+cmp byte [BLOCKS_ADDRESS+ecx], 0
+je r_swept
+mov edi, ecx
+shl edi, BLOCK_SHIFT + 2
+add edi, MARKS_ADDRESS
+mov edx, 1 shl BLOCK_SHIFT
+r_look:
+cmp dword [edi], 0
+jne r_swept
+add edi, 4
+sub edx, 1
+jnz r_look
+mov byte [BLOCKS_ADDRESS+ecx], 0
+r_swept:
 ret
 ]]
 
@@ -286,10 +331,13 @@ function M.prepare(on, control, C)
     return { OVERLAY = 0, MARKS_ADDRESS = 0, OVERLAY_TILES = M.TILES, REBUILD_ADDRESS = 0,
       OVERLAY_REBUILD_ADDRESS = 0 }
   end
-  local marks = core.allocate(M.TILES * 4, true)
+  local marks = core.allocate((M.BLOCKS << M.BLOCK_SHIFT) * 4, true)
   local stamps = core.allocate(M.UNITS, true)
   local generation = core.allocate(4, true)
-  M.memory = { marks = marks, stamps = stamps, generation = generation }
+  local blocks = core.allocate(M.BLOCKS, true)
+  local sweep = core.allocate(4, true)
+  M.memory = { marks = marks, stamps = stamps, generation = generation, blocks = blocks,
+    sweep = sweep }
   core.writeInteger(control + C.OVERLAY_ON, 1)
   core.writeInteger(control + C.OVERLAY_REBUILD, 1)   -- in the baseline: every load rebuilds
   return { OVERLAY = 1, MARKS_ADDRESS = marks, OVERLAY_TILES = M.TILES,
@@ -303,6 +351,10 @@ function M.rebuildRoutine(values)
     REBUILD_ADDRESS = values.REBUILD_ADDRESS,
     MARKS_ADDRESS = M.memory.marks,
     GENERATION_ADDRESS = M.memory.generation,
+    BLOCKS_ADDRESS = M.memory.blocks,
+    BLOCKS = M.BLOCKS,
+    BLOCK_SHIFT = M.BLOCK_SHIFT,
+    SWEEP_ADDRESS = M.memory.sweep,
     TILES = M.TILES,
     QUEUE_ADDRESS = values.QUEUE_ADDRESS,
     QUEUE_COUNT_ADDRESS = values.QUEUE_COUNT_ADDRESS,
@@ -358,6 +410,8 @@ function M.install(h)
     ON_ADDRESS = h.onAddress,
     TILES = M.TILES,
     MARKS_ADDRESS = mem.marks,
+    BLOCKS_ADDRESS = mem.blocks,
+    BLOCK_SHIFT = M.BLOCK_SHIFT,
     PLAYER_ADDRESS = readAddress(player + M.PLAYER_OPERAND),
     BASE_HEIGHT_ADDRESS = h.baseHeight,
     LIVE_HEIGHT_ADDRESS = h.liveHeight,
@@ -390,6 +444,8 @@ function M.install(h)
     MAP_ROWS = 400,
     MARKS_ADDRESS = mem.marks,
     STAMPS_ADDRESS = mem.stamps,
+    BLOCKS_ADDRESS = mem.blocks,
+    BLOCK_SHIFT = M.BLOCK_SHIFT,
     GENERATION_ADDRESS = mem.generation,
     UNIT_UID = h.unitField(h.UNIT_UID),
     UNIT_OWNER = h.unitField(h.UNIT_OWNER),

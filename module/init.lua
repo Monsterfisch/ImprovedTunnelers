@@ -537,6 +537,22 @@ ROUTE.collapseSpeedMax = 4000                 -- tiles a second the collapse may
 ROUTE.findCounterOperand = 0x0D               -- in findTunnelTarget: the entrance's search
                                               -- counter, the attempt it is on
 
+-- findTunnelTarget hands the search a reach that grows with the entrance's attempts:
+-- 20, 20, 40, 40, then 80 tiles. Every tunnel on the map, the player's and the AI's, comes
+-- through these five constants, so writing them caps how far any tunnel can be dug.
+ROUTE.findTarget = "56 8B 74 24 08 69 F6 2C 03 00 00 8B 86 ? ? ? ? 85 C0 0F 8C ? ? ? ? 7F 07 B9 14 00 00 00"
+ROUTE.reaches = { [0x1B] = 0x14, [0x27] = 0x14, [0x33] = 0x28, [0x3F] = 0x28, [0x54] = 0x50 }
+ROUTE.digRange = 80                           -- the reach in use (digging.range)
+
+-- acquireShootTarget's scan over the enemy list, the one every ranged unit without an order
+-- runs - mangonels included, which never ask the worth-aiming-at test. The hook replaces the
+-- unit type read and the add after it (11 bytes); the jne at +0x0E leads to "next enemy".
+ROUTE.enemyScan = "66 83 BC 33 ? ? ? ? 00 B9 06 00 00 00 0F 85 ? ? ? ? 8B AC 33 ? ? ? ? "
+  .. "3B 2C 90 0F 85 ? ? ? ? 0F BF 84 33 ? ? ? ? 83 C0 D4 83 F8 1D"
+ROUTE.enemyScanHook = 0x24
+ROUTE.enemyScanHookSize = 11
+ROUTE.enemyScanNext = 0x0E
+
 -- How close two collapses have to be to count as the same breach, so the second one adds
 -- its time to the first zone instead of taking a second one.
 local DENIAL_STACK_RADIUS = 2
@@ -749,7 +765,7 @@ local DEFAULTS = {
   targets = { towers_and_gates = false, under_buildings = false },
   collapse = { enabled = false, damage = 2500, spread = false, spread_damage = 60, spread_radius = 2,
     tiles_per_second = 80, entrance_lost = false },
-  digging = { unselectable = false, untargetable = false, trap_proof = false, overlay = false },
+  digging = { unselectable = false, untargetable = false, trap_proof = false, overlay = false, range = 32 },
   diagnostics = { enabled = false },
   ui = { enabled = false },
   stances = { enabled = false },
@@ -940,7 +956,9 @@ return {
     local terrainOn = setting(config, "terrain", "enabled")
     local messageOn = setting(config, "denial", "message")
     local retargetOn = setting(config, "retarget", "enabled")
-    local retargetRange = setting(config, "retarget", "range", 20, 200)
+    local digRange = setting(config, "digging", "range", 10, 80)
+    ROUTE.digRange = digRange
+    local retargetRange = math.min(setting(config, "retarget", "range", 20, 200), digRange)
     local retargetMax = setting(config, "retarget", "max", 1, 30)
     local targetsOn = setting(config, "targets", "towers_and_gates")
     local collapseOn = setting(config, "collapse", "enabled")
@@ -985,7 +1003,7 @@ return {
       pathMax = ROUTE.pathMax, pathOffset = ROUTE.pathOffset,
     }
     if not (queueWanted or routingOn or targetsOn or underOn or unselectableOn or untargetableOn
-        or trapProofOn or uiOn or stancesOn or raidsOn) then
+        or trapProofOn or uiOn or stancesOn or raidsOn or digRange ~= VANILLA_RANGE) then
       local attached, reason = pcall(state.attach, self, C, layout)
       if not attached then log(ERROR, "Improved Tunnelers save support is off. " .. tostring(reason)) end
       log(INFO, "improved-tunnelers: every option is off; the game is left unchanged.")
@@ -1881,6 +1899,11 @@ return {
           RECORD_ADDRESS = control + C.RECORD,
           REDIRECT_HOW_ADDRESS = control + C.REDIRECT_HOW,
           MAX_ADDRESS = control + C.RETARGET_MAX,
+          DIG_RANGE = ROUTE.digRange,
+          UNIT_WORKPLACE = unitField(UNIT_WORKPLACE),
+          BUILDING_STRIDE = SEARCH_STRIDE,
+          BUILDING_SOME_X = (buildingBase + BUILDING_SOME_X) & 0xFFFFFFFF,
+          BUILDING_SOME_Y = (buildingBase + BUILDING_SOME_Y) & 0xFFFFFFFF,
           UNIT_OWNER = unitField(UNIT_OWNER),
           UNIT_SIEGE_TARGET = unitField(UNIT_SIEGE_TARGET),
           UNIT_X = unitField(UNIT_X),
@@ -1971,7 +1994,7 @@ return {
           AIM_AT_LINE_ADDRESS = aimAtLine,
           SEARCHED_ADDRESS = control + C.SEARCHED,
           LINE_SEARCH_ADDRESS = lineSearch,
-          VANILLA_RANGE = VANILLA_RANGE,
+          VANILLA_RANGE = ROUTE.digRange,
           LINE_LIFETIME = LINE_LIFETIME_SECONDS * TICKS_PER_SECOND,
           NEW_LINE_ADDRESS = newLine,
           DIAGNOSTICS_ADDRESS = control + C.DIAGNOSTICS,
@@ -1986,7 +2009,7 @@ return {
           OURS_ADDRESS = control + C.OURS,
           QUIET_ADDRESS = control + C.QUIET,
           AIM_RANGE_ADDRESS = control + C.AIM_RANGE,
-          VANILLA_RANGE = VANILLA_RANGE,
+          VANILLA_RANGE = ROUTE.digRange,
           LINE_SEARCH_ADDRESS = lineSearch,
           GAME_TILE_ADDRESS = control + C.GAME_TILE,
           GAME_X_ADDRESS = control + C.GAME_X,
@@ -2231,6 +2254,42 @@ return {
       log(ERROR, "Protection from killing pits while digging is off. The trap check could not be bound.")
     end
 
+    -- ... and the shooters' own enemy scan passes them by too (mangonels, idle archers).
+    local scanSite = (aimReady and unitBase ~= nil)
+      and scanOptional(ROUTE.enemyScan, "the shooters' enemy scan") or nil
+    if scanSite ~= nil then
+      local hook = scanSite + ROUTE.enemyScanHook
+      local typeOffset = readInteger(hook + 4)
+      install("Protection from shooters' scans while digging", function()
+        local skip = core.allocateAssembly(templates.not_scanned, {
+          ENABLED_ADDRESS = control + C.HIDE_TARGET,
+          TYPE_OFFSET = typeOffset,
+          STATE_OFFSET = (typeOffset - UNIT_TYPE + UNIT_STATE) & 0xFFFFFFFF,
+          TUNNELER_TYPE = UNIT_TYPE_TUNNELER,
+          NEXT_ADDRESS = jumpTarget(scanSite + ROUTE.enemyScanNext),
+          RETURN_ADDRESS = hook + ROUTE.enemyScanHookSize,
+        })
+        writeJump(hook, skip, ROUTE.enemyScanHookSize)
+      end)
+    end
+
+    -- How far a tunnel may be dug: the game's own widening search, capped at digging.range.
+    local rangeReady = digRange == VANILLA_RANGE
+    local reachSite = (not rangeReady) and scanOptional(ROUTE.findTarget, "the tunnel reach") or nil
+    if reachSite ~= nil then
+      rangeReady = install("Tunnel reach", function()
+        for offset, reach in pairs(ROUTE.reaches) do
+          if readByte(reachSite + offset) & 0xFF ~= 0xB9 or readInteger(reachSite + offset + 1) ~= reach then
+            error(string.format("the reach at +0x%X is not the game's", offset))
+          end
+          stage(reachSite + offset, { 0xB9, table.unpack(core.itob(math.min(reach, digRange))) })
+        end
+      end)
+    end
+    if not rangeReady then
+      log(ERROR, "The tunnel reach could not be set; tunnels dig as far as the game lets them.")
+    end
+
     ---------------------------------------------------------------------------------
     -- 3. The attack-here button, and the dig tunnel button one slot along
     ---------------------------------------------------------------------------------
@@ -2443,9 +2502,9 @@ return {
     end
 
     log(INFO, string.format(
-      "improved-tunnelers: build denial %s%s, tunnels %s, targets %s, collapse %s, "
+      "improved-tunnelers: tunnels reach %d tiles, build denial %s%s, tunnels %s, targets %s, collapse %s, "
       .. "buttons %s, tunnelers %s, stances %s, AI raid tunnellers %s.",
-      denialOn and (denialReady and string.format("on, %d ticks", denialTicks) or "unavailable")
+      digRange, denialOn and (denialReady and string.format("on, %d ticks", denialTicks) or "unavailable")
         or "off",
       (denialReady and messageOn)
         and ", localized refusal pending game-text initialization"

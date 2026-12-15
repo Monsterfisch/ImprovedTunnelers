@@ -1767,6 +1767,8 @@ jmp RETURN_ADDRESS
 -- lay, 8 the tunnel is as long as a plan can hold, 9 waiting its turn for a search). The
 -- line only moves on once the path to its new target is actually laid. EBX, ESI and EDI
 -- are kept.
+-- A tunnel is never sent on further than DIG_RANGE tiles (the larger of the x and y
+-- distances) from its own entrance: the search reach is what is left of it.
 local redirect = [[
 push ebx
 push esi
@@ -1786,6 +1788,38 @@ movsx ecx, word [esi+UNIT_SIEGE_TARGET]
 mov [AIM_SIEGE_ADDRESS], ecx
 mov ecx, [RANGE_ADDRESS]
 mov [AIM_RANGE_ADDRESS], ecx
+movsx ecx, word [esi+UNIT_WORKPLACE]
+test ecx, ecx
+jle redirect_reach
+imul ecx, ecx, BUILDING_STRIDE
+movsx eax, word [esi+UNIT_X]
+movsx edx, word [ecx+BUILDING_SOME_X]
+sub eax, edx
+cdq
+xor eax, edx
+sub eax, edx
+push eax
+movsx eax, word [esi+UNIT_Y]
+movsx edx, word [ecx+BUILDING_SOME_Y]
+sub eax, edx
+cdq
+xor eax, edx
+sub eax, edx
+pop edx
+cmp eax, edx
+jge redirect_far
+mov eax, edx
+redirect_far:
+mov ecx, DIG_RANGE
+sub ecx, eax
+jg redirect_left
+mov dword [REDIRECT_HOW_ADDRESS], 5
+jmp redirect_none
+redirect_left:
+cmp ecx, [AIM_RANGE_ADDRESS]
+jge redirect_reach
+mov [AIM_RANGE_ADDRESS], ecx
+redirect_reach:
 movsx ecx, word [esi+UNIT_X]
 mov [AIM_FROM_X_ADDRESS], ecx
 movsx ecx, word [esi+UNIT_Y]
@@ -3082,10 +3116,7 @@ ret
 local queue_tick = [[
 pushad
 if OVERLAY = 1
-cmp dword [REBUILD_ADDRESS], 0
-je tick_marked
 call OVERLAY_REBUILD_ADDRESS
-tick_marked:
 end if
 cmp dword [DIAGNOSTICS_ADDRESS], 0
 je tick_unwatched
@@ -3349,6 +3380,32 @@ target_vanilla:
 jmp RETURN_ADDRESS
 ]]
 
+-- The shooters' scan over their enemy list (acquireShootTarget, no order given). It never
+-- asks the worth-aiming-at test, which is how mangonels found tunnelers underground. A
+-- tunneler digging is passed over like a dead one. Replaces the unit type read and the add
+-- after it; ECX (6) is left alone for the "next enemy" code.
+local not_scanned = [[
+cmp dword [ENABLED_ADDRESS], 0
+je scan_vanilla
+cmp word [ebx+esi+TYPE_OFFSET], TUNNELER_TYPE
+jne scan_vanilla
+movzx eax, word [ebx+esi+STATE_OFFSET]
+cmp ax, 3
+je scan_hidden
+cmp ax, 4
+je scan_hidden
+cmp ax, 8
+je scan_hidden
+cmp ax, 9
+je scan_hidden
+scan_vanilla:
+movsx eax, word [ebx+esi+TYPE_OFFSET]
+add eax, -0x2C
+jmp RETURN_ADDRESS
+scan_hidden:
+jmp NEXT_ADDRESS
+]]
+
 -- A killing pit lets a tunneller pass that is underground - waiting below its entrance (9),
 -- digging (3) or bringing its tunnel down (4): it takes no damage and the pit stays shut.
 -- Replaces processDamageFromKillingPit's first two instructions; ECX is the function's own
@@ -3537,6 +3594,7 @@ return {
   find_anchor = find_anchor,
   no_anchor = no_anchor,
   not_a_target = not_a_target,
+  not_scanned = not_scanned,
   trap_proof = trap_proof,
   strike = strike,
   join_near = join_near,
