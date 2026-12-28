@@ -793,7 +793,7 @@ local DEFAULTS = {
   collapse = { enabled = false, damage = 2500, spread = false, spread_damage = 60, spread_radius = 2,
     tiles_per_second = 80, entrance_lost = false, spare_friendly = false },
   digging = { unselectable = false, untargetable = false, trap_proof = false, overlay = false, range = 80,
-    need_target = true },
+    need_target = false },
   diagnostics = { enabled = false },
   ui = { enabled = false },
   stances = { enabled = false },
@@ -987,7 +987,20 @@ return {
     local terrainOn = setting(config, "terrain", "enabled")
     local messageOn = setting(config, "denial", "message")
     local retargetOn = setting(config, "retarget", "enabled")
+    -- How far a tunnel may be dug: the game's own widening search, capped at digging.range.
+    -- Without those five reaches the game's 80 tiles hold everywhere.
     local digRange = setting(config, "digging", "range", 10, 80)
+    local reachSite = digRange ~= VANILLA_RANGE and scanOptional(ROUTE.findTarget, "the tunnel reach") or nil
+    for offset, reach in pairs(reachSite and ROUTE.reaches or {}) do
+      if readByte(reachSite + offset) & 0xFF ~= 0xB9 or readInteger(reachSite + offset + 1) ~= reach then
+        reachSite = nil
+        break
+      end
+    end
+    if digRange ~= VANILLA_RANGE and reachSite == nil then
+      log(ERROR, "The tunnel reach could not be set; tunnels dig as far as the game lets them.")
+      digRange = VANILLA_RANGE
+    end
     ROUTE.digRange = digRange
     local retargetRange = math.min(setting(config, "retarget", "range", 20, 200), digRange)
     local retargetMax = setting(config, "retarget", "max", 1, 30)
@@ -1078,7 +1091,7 @@ return {
       unitsState = readAddress(tunneler + TUNNELER_UNITS_STATE_OPERAND)
     end
 
-    local tickSite = (queueWanted or routingOn)
+    local tickSite = (queueWanted or routingOn or setting(config, "digging", "need_target"))
       and scanOptional(AOB_TICK_COUNTER, "the game tick counter")
     local ticks = tickSite and readAddress(tickSite + 8) or nil
     if diagnosticsOn and not (tunneler and ticks) then
@@ -1864,6 +1877,7 @@ return {
             FOLLOW_AT_ADDRESS = control + C.FOLLOW_AT,
             FOLLOW_FIRST_ADDRESS = control + C.FOLLOW_FIRST,
             FOLLOW_PICK_ADDRESS = control + C.FOLLOW_PICK,
+            AIM_RANGE_ADDRESS = control + C.AIM_RANGE,
             LINE_ADDRESS = lines,
             ROUTE_SIZE = ROUTE.size,
             ROUTES_ADDRESS = control + C.ROUTES,
@@ -1934,7 +1948,6 @@ return {
         local aimAtLine = core.allocateAssembly(templates.aim_at_line, {
           AIM_FROM_X_ADDRESS = control + C.AIM_FROM_X,
           AIM_FROM_Y_ADDRESS = control + C.AIM_FROM_Y,
-          RANGE_ADDRESS = control + C.RETARGET_RANGE,
           PIN_SLACK = ROUTE.pinSlack,
           AIM_RANGE_ADDRESS = control + C.AIM_RANGE,
           AIM_PIN_ADDRESS = control + C.AIM_PIN,
@@ -1991,6 +2004,7 @@ return {
         end
         local playerData = (readAddress(tunneler + ROUTE.watch.armyOperand) - ROUTE.watch.armySize) & 0xFFFFFFFF
         local targetOwners = core.allocate(ROUTE.watch.units * 8, true)
+        layout.owners, layout.ownerSlots = targetOwners, ROUTE.watch.units
         local lordAlive = core.allocateAssembly(templates.lord_alive, {
           PLAYER_STRIDE = PLAYER_STRIDE,
           LORD_ADDRESS = playerData + ROUTE.lord,
@@ -2420,9 +2434,10 @@ return {
         })
         writeJump(hook, skip, ROUTE.enemyScanHookSize)
       end)
+    elseif aimReady then
+      log(ERROR, "Protection from shooters' scans while digging is off. The shooters' enemy scan was not found.")
     end
 
-    -- How far a tunnel may be dug: the game's own widening search, capped at digging.range.
     if setting(config, "digging", "need_target") then
       ROUTE.needReady = install("Digging in only with a target in reach", function()
         if not (tunneler and unitBase and guardsHold(tunneler, ROUTE.need.guards, "the dig-in")) then
@@ -2525,20 +2540,12 @@ return {
       end)
     end
 
-    local rangeReady = digRange == VANILLA_RANGE
-    local reachSite = (not rangeReady) and scanOptional(ROUTE.findTarget, "the tunnel reach") or nil
     if reachSite ~= nil then
-      rangeReady = install("Tunnel reach", function()
+      install("Tunnel reach", function()
         for offset, reach in pairs(ROUTE.reaches) do
-          if readByte(reachSite + offset) & 0xFF ~= 0xB9 or readInteger(reachSite + offset + 1) ~= reach then
-            error(string.format("the reach at +0x%X is not the game's", offset))
-          end
           stage(reachSite + offset, { 0xB9, table.unpack(core.itob(math.min(reach, digRange))) })
         end
       end)
-    end
-    if not rangeReady then
-      log(ERROR, "The tunnel reach could not be set; tunnels dig as far as the game lets them.")
     end
 
     ---------------------------------------------------------------------------------
